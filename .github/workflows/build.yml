@@ -15,8 +15,8 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: Version to publish (like 1.0.12)
-        required: true
+        description: Version to publish (like 1.0.12); leave empty to only check the key
+        default: ''
       codename:
         description: Optional code name for the release title and notes
         default: ''
@@ -41,7 +41,37 @@ env:
   HEXARIS_CODENAME: ${{ inputs.codename }}
 
 jobs:
+  key:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the key is the one installed boxes trust
+        # Boxes verify every update against the certificate they were installed
+        # with. Check the key against the last published release's signature, so a
+        # wrong key stops here instead of producing an update every box refuses.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.HEXARIS_SECUREBOOT_KEY }}
+        run: |
+          cd "$RUNNER_TEMP"
+          printf '%s\n' "$KEY" > key.pem
+          openssl pkey -in key.pem -pubout -out key.pub
+          openssl x509 -in key.pem -pubkey -noout > cert.pub
+          cmp -s key.pub cert.pub || { echo "::error::The key and the certificate in HEXARIS_SECUREBOOT_KEY don't belong together."; exit 1; }
+          rm key.pem
+          prev="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          [ -n "$prev" ] || { echo "No earlier release to check against."; exit 0; }
+          gh release download "$prev" --repo "$GITHUB_REPOSITORY" --pattern '*.update' --pattern '*.update.sig'
+          if openssl dgst -sha256 -verify key.pub -signature ./*.update.sig ./*.update; then
+            echo "The key matches $prev, so boxes will accept this update."
+          else
+            echo "::error::This key didn't sign $prev. Installed boxes would refuse this update. Use the original key."
+            exit 1
+          fi
+          rm -f ./*.update ./*.update.sig
+
   iso:
+    needs: key
+    if: ${{ inputs.release != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
@@ -57,7 +87,7 @@ jobs:
           KEY: ${{ secrets.HEXARIS_SECUREBOOT_KEY }}
         run: |
           [ -n "$SOURCE_TOKEN" ] || { echo "::error::Add the SOURCE_TOKEN secret (see the top of this workflow)."; exit 1; }
-          [ -n "$KEY" ] || echo "::warning::HEXARIS_SECUREBOOT_KEY isn't set: this release won't be signed and won't boot with Secure Boot."
+          [ -n "$KEY" ] || { echo "::error::Add the HEXARIS_SECUREBOOT_KEY secret: installed boxes refuse unsigned updates."; exit 1; }
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.SOURCE_REPO }}
