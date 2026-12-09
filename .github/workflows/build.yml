@@ -1,0 +1,168 @@
+name: Build a release
+
+# Builds a Hexaris release from the private source repository and publishes it
+# here. It runs in this public repository because Actions minutes are free for
+# public repositories. The source code stays private: only the ISO and update
+# files (which are published anyway) and the build logs are public.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   SOURCE_TOKEN            fine-grained token, repository Subuwu97/Hexaris,
+#                           Contents: read and write (read to build, write to tag
+#                           the source and write release notes)
+#   HEXARIS_SECUREBOOT_KEY  the Secure Boot signing key and certificate (PEM),
+#                           the same value as in the source repository
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Version to publish (like 1.0.12)
+        required: true
+      codename:
+        description: Optional code name for the release title and notes
+        default: ''
+      prerelease:
+        description: Mark the release as a beta (only the beta update channel sees it)
+        type: boolean
+        default: false
+      ref:
+        description: Branch, tag or commit of the source to build
+        default: main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: Subuwu97/Hexaris
+  HEXARIS_VERSION: ${{ inputs.release }}
+  HEXARIS_CODENAME: ${{ inputs.codename }}
+
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: debian:trixie
+      options: --privileged
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates gh
+      - name: Check the secrets
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          KEY: ${{ secrets.HEXARIS_SECUREBOOT_KEY }}
+        run: |
+          [ -n "$SOURCE_TOKEN" ] || { echo "::error::Add the SOURCE_TOKEN secret (see the top of this workflow)."; exit 1; }
+          [ -n "$KEY" ] || echo "::warning::HEXARIS_SECUREBOOT_KEY isn't set: this release won't be signed and won't boot with Secure Boot."
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - id: src
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+        working-directory: web
+      - name: Build
+        run: |
+          export HEXARIS_VERSION="${HEXARIS_VERSION#v}"
+          image/build.sh
+        env:
+          HEXARIS_SECUREBOOT_KEY: ${{ secrets.HEXARIS_SECUREBOOT_KEY }}
+      - name: Upload the release files to a draft release
+        # Drafts aren't visible to the updater; the release job publishes it
+        # once the boot tests pass.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${HEXARIS_VERSION#v}"
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"v$v\") | .id"); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done
+          gh release create "v$v" image/hexaris-* --repo "$GITHUB_REPOSITORY" --draft \
+            --title "Hexaris $v${HEXARIS_CODENAME:+ \"$HEXARIS_CODENAME\"}" --notes "Draft: waiting for the boot tests."
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: image/build.log
+
+  boot:
+    needs: iso
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.iso.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          sparse-checkout: image/test
+      - name: Download the ISO from the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${HEXARIS_VERSION#v}"
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "[.[] | select(.draft and .tag_name == \"v$v\")][0].id")"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" --jq '.[] | select(.name | endswith(".iso")) | "\(.id) \(.name)"' |
+            while read -r aid name; do
+              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$aid" > "$name"
+            done
+          ls -la hexaris-*.iso
+      - name: Install QEMU and UEFI firmware
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf socat
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Boot with BIOS
+        run: image/test/boot-test.sh hexaris-*.iso bios
+      - name: Boot with UEFI
+        if: always()
+        run: image/test/boot-test.sh hexaris-*.iso uefi
+      - name: Boot with UEFI and Secure Boot
+        if: always()
+        run: image/test/boot-test.sh hexaris-*.iso uefi-secureboot
+      - if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-test
+          path: |
+            boot-*.log
+            screen-*.ppm
+
+  release:
+    needs: [iso, boot]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          SHA: ${{ needs.iso.outputs.sha }}
+        run: |
+          v="${HEXARIS_VERSION#v}"
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "[.[] | select(.draft and .tag_name == \"v$v\")][0].id")"
+          [ -n "$id" ] && [ "$id" != null ] || { echo "::error::No draft release v$v found."; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" --jq '.[].name' | grep -q "\.update\.sig$" ||
+            echo "::warning::This release isn't signed: set the HEXARIS_SECUREBOOT_KEY secret."
+          # Tag the source too, so the next release's notes start from here.
+          GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_REPO/git/refs" -f ref="refs/tags/v$v" -f sha="$SHA" >/dev/null 2>&1 || true
+          # What changed, from the source repository's merged pull requests since the last release.
+          prev="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$SOURCE_REPO/releases/generate-notes" \
+            -f tag_name="v$v" -f target_commitish="$SHA" ${prev:+-f previous_tag_name="$prev"} \
+            --jq .body > notes.md || echo "Hexaris $v" > notes.md
+          if [ -n "$HEXARIS_CODENAME" ]; then
+            { printf 'Hexaris %s, code name **%s**.\n\n' "$v" "$HEXARIS_CODENAME"; cat notes.md; } > notes.tmp && mv notes.tmp notes.md
+          fi
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false \
+            -F prerelease=${{ inputs.prerelease && 'true' || 'false' }} -F body=@notes.md >/dev/null
